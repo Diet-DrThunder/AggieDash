@@ -951,16 +951,28 @@ function targetSeasonYear(cfg) {
     return springSport && now.getMonth() >= 5 ? now.getFullYear() + 1 : now.getFullYear();
 }
 
-// Only ever returns a poll for the upcoming season — if that season's
-// preseason poll hasn't been released yet, this returns an empty list
-// rather than falling back to a stale prior-season poll.
+// Returns the latest AP poll for the configured season. If that season has
+// no poll yet (e.g. next football season's preseason poll isn't out), or ESPN
+// answers with a poll dated before the season began, this returns an empty
+// list instead of showing a stale prior-season poll.
 async function fetchApPoll(cfg) {
     if (apPollCache && apPollCache.sport === currentSport) return apPollCache.ranks;
     const year = targetSeasonYear(cfg);
-    const rankData = await fetchJSON(`${ESPN}/${cfg.espnSport}/${cfg.espnLeague}/rankings?season=${year}&seasontype=1`);
-    const poll = rankData?.rankings?.find(r => /^AP\s*Top\s*25$/i.test(r.name || '') || /^AP/i.test(r.shortName || ''));
-    const ranks = poll?.ranks || [];
-    apPollCache = { sport: currentSport, ranks };
+    const base = `${ESPN}/${cfg.espnSport}/${cfg.espnLeague}/rankings`;
+    const startMs = cfg.seasonStart ? new Date(cfg.seasonStart).getTime() : 0;
+
+    let ranks = [], headline = '';
+    for (const url of [`${base}?season=${year}`, `${base}?season=${year}&seasontype=1`]) {
+        const rankData = await fetchJSON(url);
+        const poll = rankData?.rankings?.find(r => /^AP\s*Top\s*25$/i.test(r.name || '') || /^AP/i.test(r.shortName || ''));
+        if (!poll?.ranks?.length) continue;
+        const stamp = poll.date || poll.lastUpdated || rankData?.date;
+        if (stamp && startMs && new Date(stamp).getTime() < startMs) continue; // stale prior-season poll
+        ranks = poll.ranks;
+        headline = poll.shortHeadline || poll.headline || '';
+        break;
+    }
+    apPollCache = { sport: currentSport, ranks, headline };
     return ranks;
 }
 
@@ -974,33 +986,54 @@ async function refreshRankBadges(cfg) {
     } catch (e) { /* badges just won't show — non-critical */ }
 }
 
-// Live win-loss + conference record for one team, straight from its ESPN
-// team profile. Reads 0-0 before the season starts and updates on its own
-// since nothing here is cached across page loads.
+// Season-scoped overall + conference record, computed from the team's own
+// schedule for the configured season (so it reads 0-0 before the season starts
+// and updates as games are played, and never leaks last season's record).
 async function fetchTeamRecord(cfg, teamId) {
-    if (!teamId) return { overall: '0-0', conference: '0-0' };
-    const cacheKey = `${cfg.espnLeague}:${teamId}`;
+    const none = { overall: '—', conference: '—', w: 0, l: 0, cw: 0, cl: 0 };
+    if (!teamId) return none;
+    const year = targetSeasonYear(cfg);
+    const cacheKey = `${cfg.espnLeague}:${year}:${teamId}`;
     if (teamRecordCache[cacheKey]) return teamRecordCache[cacheKey];
-    const data = await fetchJSON(`${ESPN}/${cfg.espnSport}/${cfg.espnLeague}/teams/${teamId}`);
-    const items = data?.team?.record?.items || [];
-    const overall = items.find(i => i.type === 'total')?.summary || items[0]?.summary || '0-0';
-    const conference = items.find(i => /vsconf/i.test(i.type || '') || /conference/i.test(i.description || i.name || ''))?.summary || '0-0';
-    const result = { overall, conference, team: data?.team || null };
+
+    const data = await fetchJSON(`${ESPN}/${cfg.espnSport}/${cfg.espnLeague}/teams/${teamId}/schedule?season=${year}`);
+    if (!data) return none; // fetch failed — don't cache, don't pretend it's 0-0
+
+    const startMs = cfg.seasonStart ? new Date(cfg.seasonStart).getTime() : 0;
+    let w = 0, l = 0, cw = 0, cl = 0;
+    (data.events || []).forEach(e => {
+        if (new Date(e.date).getTime() < startMs) return;
+        const comp = e.competitions?.[0];
+        if (!comp?.status?.type?.completed) return;
+        const me  = comp.competitors?.find(x => String(x.team?.id) === String(teamId));
+        const opp = comp.competitors?.find(x => String(x.team?.id) !== String(teamId));
+        if (!me) return;
+        let won;
+        if (typeof me.winner === 'boolean') won = me.winner;
+        else {
+            const a = getScore(me), b = getScore(opp);
+            if (a === null || b === null) return;
+            won = a > b;
+        }
+        won ? w++ : l++;
+        if (comp.conferenceCompetition) { won ? cw++ : cl++; }
+    });
+
+    const result = { overall: `${w}-${l}`, conference: `${cw}-${cl}`, w, l, cw, cl };
     teamRecordCache[cacheKey] = result;
     return result;
 }
 
-// Try ESPN's live conference grouping for whichever sport is active; only
-// trust it if it actually looks like the SEC. Falls back to a known-good
-// hardcoded roster for football specifically (never reused across sports —
-// see note above), otherwise reports unavailable rather than showing the
-// wrong teams.
-async function fetchSecRoster(cfg) {
-    const groupData = await fetchJSON(`${ESPN}/${cfg.espnSport}/${cfg.espnLeague}/teams?groups=8&limit=30`);
-    let teams = groupData?.sports?.[0]?.leagues?.[0]?.teams?.map(t => t.team).filter(Boolean) || [];
+// SEC members by school name. Names are stable across sports, unlike team IDs
+// and conference group numbers, so this works for football, basketball and baseball.
+const SEC_SCHOOLS = ['Alabama','Arkansas','Auburn','Florida','Georgia','Kentucky','LSU','Mississippi State','Missouri','Oklahoma','Ole Miss','South Carolina','Tennessee','Texas','Texas A&M','Vanderbilt'];
 
-    const looksRight = teams.length >= 10 && teams.some(t => /Texas A&M|Alabama|Georgia/i.test(t.displayName || ''));
-    if (looksRight) return teams;
+async function fetchSecRoster(cfg) {
+    const all = await fetchJSON(`${ESPN}/${cfg.espnSport}/${cfg.espnLeague}/teams?limit=1000`);
+    const list = all?.sports?.[0]?.leagues?.[0]?.teams?.map(t => t.team).filter(Boolean) || [];
+    const seen = new Set();
+    const teams = list.filter(t => SEC_SCHOOLS.includes(t.location) && !seen.has(t.id) && seen.add(t.id));
+    if (teams.length >= 10) return teams;
 
     if (cfg.espnLeague === 'college-football') {
         const profiles = await Promise.all(SEC_TEAM_IDS_FOOTBALL.map(id => fetchJSON(`${ESPN}/${cfg.espnSport}/${cfg.espnLeague}/teams/${id}`)));
@@ -1046,7 +1079,8 @@ async function openRankModal(which) {
         })));
         if (myToken !== rankModalToken || !contentEl()) return;
         const rows = withRecords.map(r => rankTableRow(r.team?.id, r.team, `#${r.rank}`, r.overall, r.conference, cfg)).join('');
-        contentEl().innerHTML = `<table class="rank-table"><thead><tr><th class="num">Rank</th><th>Team</th><th class="num">Overall</th><th class="num">Conf</th></tr></thead><tbody>${rows}</tbody></table>`;
+        const hl = apPollCache?.headline ? `<div class="roster-sub" style="margin-bottom:6px;">${apPollCache.headline}</div>` : '';
+        contentEl().innerHTML = hl + `<table class="rank-table"><thead><tr><th class="num">Rank</th><th>Team</th><th class="num">Overall</th><th class="num">Conf</th></tr></thead><tbody>${rows}</tbody></table>`;
     } else {
         // Record data is fetched live per team so it reads 0-0 before
         // conference play starts and updates automatically as games happen.
@@ -1058,6 +1092,7 @@ async function openRankModal(which) {
         }
         const withRecords = await Promise.all(roster.map(async t => ({ team: t, ...(await fetchTeamRecord(cfg, t.id)) })));
         if (myToken !== rankModalToken || !contentEl()) return;
+        withRecords.sort((x, y) => (y.cw - x.cw) || (x.cl - y.cl) || (y.w - x.w) || (x.l - y.l) || teamName(x.team).localeCompare(teamName(y.team)));
         const rows = withRecords.map((t, i) => rankTableRow(t.team?.id, t.team, i + 1, t.overall, t.conference, cfg)).join('');
         contentEl().innerHTML = `<table class="rank-table"><thead><tr><th class="num">#</th><th>Team</th><th class="num">Overall</th><th class="num">Conf</th></tr></thead><tbody>${rows}</tbody></table>`;
     }
