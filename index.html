@@ -689,7 +689,8 @@ const sportConfig = {
         espnSport:  'football',
         espnLeague: 'college-football',
         teamId:     '245',
-        season:     2026,
+        season:     2027,          // fall 2027 season
+        seasonStart: '2027-06-01', // ignore any schedule that predates this (stale prior season)
     },
     'basketball-men': {
         espnSport:  'basketball',
@@ -702,6 +703,8 @@ const sportConfig = {
         espnSport:  'baseball',
         espnLeague: 'college-baseball',
         teamId:     '123',
+        season:     2027,          // spring 2027 season
+        seasonStart: '2026-12-01', // ignore any schedule that predates this (stale prior season)
     },
 };
 
